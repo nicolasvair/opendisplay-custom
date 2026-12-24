@@ -56,7 +56,7 @@ struct ReceiverScreen: View {
     }
 
     /// iPhone mirroring gets its own layout, portrait or landscape: the Mac
-    /// screen small inside a big trackpad (PhoneMirrorLayout). Everything else
+    /// screen inside a big trackpad (PhoneMirrorLayout). Everything else
     /// keeps the picture-plus-bar layout.
     private var phoneMirror: Bool {
         deviceKind == "iPhone" && isStreaming && model.receiver.senderMode == "mirror"
@@ -681,6 +681,7 @@ final class ReceiverModel: ObservableObject {
         if let i = args.firstIndex(of: "-previewStream"), i + 1 < args.count {
             receiver.videoSize = CGSize(width: 2880, height: 1800)
             receiver.senderMode = args[i + 1]
+            receiver.startPreview(size: receiver.videoSize)
             // `-previewDisplays` adds a second Mac screen (the display menu).
             if args.contains("-previewDisplays") {
                 receiver.macDisplays = [
@@ -808,10 +809,15 @@ struct VideoLayerView: UIViewRepresentable {
     let displayLayer: AVSampleBufferDisplayLayer
     let receiver: StreamReceiver
     let useMetal: Bool
+    /// iPhone mirror layout: a zoomable picture that follows the cursor. Nil
+    /// aspect-fits the picture in the view.
+    var viewport: PictureViewport? = nil
 
     func makeUIView(context: Context) -> VideoView {
         let view = VideoView()
-        view.backgroundColor = .black
+        view.viewport = viewport
+        view.backgroundColor = viewport == nil ? .black : .clear
+        view.clipsToBounds = viewport != nil
         view.isMultipleTouchEnabled = true
         view.receiver = receiver
 
@@ -875,6 +881,7 @@ struct VideoLayerView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: VideoView, context: Context) {
+        uiView.setViewport(viewport)
         // videoSize arrives after the format description — re-fit the layers.
         uiView.setNeedsLayout()
     }
@@ -886,6 +893,51 @@ struct VideoLayerView: UIViewRepresentable {
         private let trackpad = TrackpadEngine()
         private let keyInput = MacKeyInputView()
         private var localCancellables = Set<AnyCancellable>()
+
+        // MARK: Zoomable picture (iPhone mirror layout)
+
+        fileprivate var viewport: PictureViewport?
+        /// Where the picture is now, when there is a viewport.
+        private var pictureFrame: CGRect?
+
+        func setViewport(_ new: PictureViewport?) {
+            guard new != viewport else { return }
+            // The keyboard came or went: glide. A rotation is laid out anew.
+            let glide = new?.fillsWidth == viewport?.fillsWidth
+            viewport = new
+            followCursor(animated: glide)
+        }
+
+        /// Places the picture for the current zoom, sliding it only as far as
+        /// needed to keep the cursor clear of the edges.
+        private func followCursor(animated: Bool = false) {
+            guard let viewport, let video = receiver?.videoSize, video != .zero,
+                  bounds.width > 0, bounds.height > 0 else { return }
+            let old = pictureFrame
+            let new = viewport.frame(video: video, in: bounds.size,
+                                     zoom: LocalControls.shared.pictureZoom.value,
+                                     cursor: cursorNorm, previous: old)
+            guard new != old else { return }
+            pictureFrame = new
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            let picture = metalRenderer?.metalLayer ?? layer.sublayers?.first
+            picture?.frame = new
+            updateCursorLayout()
+            if animated, let old, old.size == new.size {
+                // Additive, so cursor moves during the glide just add up.
+                for target in [picture, cursorLayer].compactMap({ $0 }) {
+                    let glide = CABasicAnimation(keyPath: "position")
+                    glide.isAdditive = true
+                    glide.fromValue = CGPoint(x: old.minX - new.minX, y: old.minY - new.minY)
+                    glide.toValue = CGPoint.zero
+                    glide.duration = 0.25
+                    glide.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    target.add(glide, forKey: nil)
+                }
+            }
+            CATransaction.commit()
+        }
 
         /// Hooks the local keyboard and trackpad to the shared bar state.
         func installLocalControls(pan: UIPanGestureRecognizer, pinch: UIPinchGestureRecognizer) {
@@ -899,6 +951,9 @@ struct VideoLayerView: UIViewRepresentable {
             }
             keyInput.receiver = receiver
             keyInput.onDismiss = { if controls.keyboardVisible { controls.keyboardVisible = false } }
+            controls.pictureZoom
+                .sink { [weak self] _ in self?.followCursor() }
+                .store(in: &localCancellables)
             addSubview(keyInput)   // zero-size; only there to own the keyboard
             controls.$keyboardVisible
                 .removeDuplicates()
@@ -947,7 +1002,9 @@ struct VideoLayerView: UIViewRepresentable {
             super.layoutSubviews()
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            if let renderer = metalRenderer {
+            if viewport != nil {
+                followCursor()
+            } else if let renderer = metalRenderer {
                 // The metal layer scales its drawable to fill its frame, so
                 // the frame itself must be the aspect-fit rect.
                 renderer.metalLayer.frame = videoRect() ?? bounds
@@ -971,6 +1028,7 @@ struct VideoLayerView: UIViewRepresentable {
 
         /// Aspect-fit rect of the video inside the view (inverse of normalized()).
         private func videoRect() -> CGRect? {
+            if viewport != nil { return pictureFrame }
             guard let video = receiver?.videoSize, video != .zero,
                   bounds.width > 0, bounds.height > 0 else { return nil }
             let scale = min(bounds.width / video.width, bounds.height / video.height)
@@ -986,6 +1044,7 @@ struct VideoLayerView: UIViewRepresentable {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             cursorLayer.isHidden = !visible || cursorLayer.contents == nil
+            followCursor()
             updateCursorLayout()
             CATransaction.commit()
             if LocalControls.shared.mode == .trackpad { updateKeyboardShift(animated: false) }

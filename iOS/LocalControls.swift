@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 
@@ -124,6 +125,19 @@ final class LocalControls: ObservableObject {
         mods &= ~bit
         lockedMods |= bit
     }
+    /// iPhone mirror layout: magnification of the Mac screen by a pinch, 1 =
+    /// its resting size. A subject rather than @Published: a pinch moves only
+    /// the picture's layer, it must not re-render the SwiftUI tree. Kept in
+    /// memory across rotations and reconnections.
+    let pictureZoom = CurrentValueSubject<CGFloat, Never>(1)
+    static let maxPictureZoom: CGFloat = 6
+
+    func zoomPicture(by factor: CGFloat) {
+        guard factor.isFinite, factor > 0 else { return }
+        let zoom = min(max(pictureZoom.value * factor, 1), Self.maxPictureZoom)
+        if zoom != pictureZoom.value { pictureZoom.send(zoom) }
+    }
+
     /// Trackpad speed multiplier (0.4…2.5).
     @Published var trackpadSpeed: Double = {
         let v = UserDefaults.standard.double(forKey: "trackpadSpeed")
@@ -187,7 +201,9 @@ struct LocalControlBar: View {
         .onChange(of: vertical) { _ in speedShown = false }   // mirror rotation: the button changes bar
         .onChange(of: controls.mode) { if $0 != .trackpad { speedShown = false } }
         .background(SafeAreaInsetsReader { insets = $0 })
-        .background(Color.black)
+        // The column floats over the picture; the bars sit beside it.
+        .background(RoundedRectangle(cornerRadius: vertical ? 10 : 0)
+            .fill(Color.black.opacity(vertical ? 0.6 : 1)))
         .environment(\.colorScheme, .dark)
         // Presented from the bar itself, outside the vertical/compact switch:
         // a popover anchored to a button that leaves the hierarchy during a
@@ -228,7 +244,6 @@ struct LocalControlBar: View {
                 }
             }
             speedButton(vertical: true)
-            Spacer(minLength: 0)
         }
         .frame(width: 44)
     }
@@ -718,6 +733,8 @@ final class TrackpadEngine {
     weak var receiver: StreamReceiver?
     /// View points per video pixel (scroll deltas travel in video pixels).
     var pointsPerVideoPixel: () -> CGFloat = { 1 }
+    /// Takes the pinch (scale factor of each step) instead of the Mac.
+    var onPinch: ((CGFloat) -> Void)?
 
     private enum Gesture { case none, pointing, scrolling, dragging, settling }
 
@@ -812,7 +829,9 @@ final class TrackpadEngine {
                 let change = spread - pinchSpread
                 pinchSpread = spread
                 if pinching {
-                    receiver?.sendMagnify(delta: Double(change / (spread - change)))
+                    let previous = spread - change
+                    if let onPinch { onPinch(spread / previous) }
+                    else { receiver?.sendMagnify(delta: Double(change / previous)) }
                     return
                 }
                 pinchSpreadChange += change
@@ -846,7 +865,7 @@ final class TrackpadEngine {
         let wasPinching = pinching
         if pinching {
             pinching = false
-            receiver?.sendMagnify(delta: 0)
+            if onPinch == nil { receiver?.sendMagnify(delta: 0) }
         }
         guard last.isEmpty else {
             // Some fingers still down: a scroll or drag keeps its meaning,
@@ -880,7 +899,7 @@ final class TrackpadEngine {
     }
 
     func reset() {
-        if pinching { receiver?.sendMagnify(delta: 0) }
+        if pinching, onPinch == nil { receiver?.sendMagnify(delta: 0) }
         pinching = false
         if gesture == .dragging { receiver?.sendButton(right: false, down: false) }
         last.removeAll()

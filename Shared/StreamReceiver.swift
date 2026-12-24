@@ -1388,8 +1388,80 @@ final class StreamReceiver: ObservableObject {
         sendControl(["type": "setMode", "mode": mode])
     }
 
+    #if DEBUG
+    private var previewing = false
+
+    /// `-previewStream`: a coloured grid as the picture and a cursor that
+    /// obeys the local trackpad, to try the layouts without a Mac.
+    func startPreview(size: CGSize) {
+        previewing = true
+        let w = Int(size.width), h = Int(size.height)
+        var buffer: CVPixelBuffer?
+        CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_32BGRA,
+                            [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &buffer)
+        guard let buffer else { return }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        let bitmap = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        if let ctx = CGContext(data: CVPixelBufferGetBaseAddress(buffer), width: w, height: h,
+                               bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+                               space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: bitmap) {
+            let cell = 180
+            for row in 0...(h / cell) {
+                for col in 0...(w / cell) {
+                    ctx.setFillColor(CGColor(red: CGFloat(col * cell) / size.width,
+                                             green: CGFloat(row * cell) / size.height,
+                                             blue: (row + col) % 2 == 0 ? 0.7 : 0.4, alpha: 1))
+                    ctx.fill(CGRect(x: col * cell, y: h - (row + 1) * cell, width: cell, height: cell))
+                }
+            }
+            ctx.setStrokeColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+            ctx.stroke(CGRect(x: 0, y: 0, width: w, height: h).insetBy(dx: 8, dy: 8), width: 16)
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        var format: CMVideoFormatDescription?
+        CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: buffer, formatDescriptionOut: &format)
+        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: .zero, decodeTimeStamp: .invalid)
+        var sample: CMSampleBuffer?
+        if let format {
+            CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: buffer, formatDescription: format,
+                                                     sampleTiming: &timing, sampleBufferOut: &sample)
+        }
+        if let sample {
+            if let list = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true),
+               CFArrayGetCount(list) > 0 {
+                let entry = unsafeBitCast(CFArrayGetValueAtIndex(list, 0), to: CFMutableDictionary.self)
+                CFDictionarySetValue(entry,
+                                     Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                                     Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+            }
+            displayLayer.enqueue(sample)
+        }
+        if let ctx = CGContext(data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 0,
+                               space: CGColorSpaceCreateDeviceRGB(),
+                               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            ctx.fillEllipse(in: CGRect(x: 0, y: 0, width: 32, height: 32))
+            ctx.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+            ctx.fillEllipse(in: CGRect(x: 6, y: 6, width: 20, height: 20))
+            if let image = ctx.makeImage() {
+                cursorSprite = (image, CGPoint(x: 0.5, y: 0.5),
+                                CGSize(width: 40 / size.width, height: 40 / size.height))
+            }
+        }
+        cursorState = (0.5, 0.5, true)
+    }
+    #endif
+
     /// Relative pointer move in desktop points, acceleration already applied.
     func sendPointer(dx: Double, dy: Double) {
+        #if DEBUG
+        if previewing {
+            cursorState = (min(max(cursorState.x + dx / 1440, 0), 0.9999),
+                           min(max(cursorState.y + dy / 900, 0), 0.9999), true)
+            onCursor?(cursorState.x, cursorState.y, true)
+            return
+        }
+        #endif
         pointerSeq &+= 1
         sendControl(["type": "pointer", "dx": dx, "dy": dy, "q": pointerSeq])
         guard pointerAckSupported else { return }
