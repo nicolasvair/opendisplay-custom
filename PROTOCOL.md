@@ -743,6 +743,12 @@ the session, stop redialing). Both are courtesy messages sent best-effort
 right before the receiver closes the connection; senders MUST NOT rely on
 receiving them (a cut cable produces neither).
 
+A sender MAY also send `closing` when its user disconnects the device. A
+receiver that keeps its last picture on screen while waiting for a reconnect
+SHOULD then drop it at once. Such a receiver MUST mark a kept picture as not
+live and SHOULD drop it after the sender's grace period (20 s on WiFi).
+Receivers that do not know the message ignore it.
+
 ### 6.2 Sender to receiver
 
 These ride the same connection as video and MUST satisfy the demux rule of
@@ -1068,6 +1074,13 @@ attempt gets 10 s and the grace is 20 s. WiFi stalls of several seconds are
 common with two receivers connected, and redialing during one prolongs it.
 A device that is not advertising its Bonjour service is dialed only every
 30 s, and at once when the service comes back.
+
+Before that, after **4 s** of silence on a paired WiFi session, the sender
+dials one spare connection to the address in use and keeps the current one.
+If the current connection delivers bytes first, the spare is closed; if the
+spare completes its TLS handshake first, the session moves onto it (the
+receiver's newcomer handling, as in section 6.4). One spare at a time, each
+replaced after 4 s, so a stalled network is not flooded with handshakes.
 
 On a remote-access session (section 2.4) the silence window is 15 s, and
 reconnection is the device's job, since the Mac cannot dial it (2.4.6).

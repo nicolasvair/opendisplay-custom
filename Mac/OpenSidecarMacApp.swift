@@ -908,7 +908,7 @@ final class SenderController: ObservableObject {
         // out too, or auto-connect resurrects the device moments later.
         if session.onUSB, let udid = session.usbUDID { usbDisabled.insert("usb:\(udid)") }
         if let name = session.wifiServiceName { wifiRemembered.remove("wifi:\(name)") }
-        end(session)
+        end(session, announcing: true)
     }
 
     func disconnectAll() {
@@ -930,8 +930,8 @@ final class SenderController: ObservableObject {
         connect(to: target, userInitiated: true)
     }
 
-    func end(_ session: DeviceSession) {
-        session.sender.stop()
+    func end(_ session: DeviceSession, announcing: Bool = false) {
+        session.sender.stop(announcingEnd: announcing)
         sessions.removeAll { $0.id == session.id }
         remoteCabledSessions.remove(session.id)
     }

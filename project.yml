@@ -155,6 +155,7 @@ targets:
       - MacTests
       - Mac/DisplayArrangement.swift
       - Mac/MirrorDisplaySelection.swift
+      - Mac/ParallelRedial.swift
       - Mac/StreamConfiguration.swift
       - Mac/VirtualCanvasSizing.swift
       - Mac/Log.swift

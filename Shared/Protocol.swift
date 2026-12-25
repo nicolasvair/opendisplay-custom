@@ -33,7 +33,7 @@ enum WireMessage {
     static let welcome = "welcome"                  // Mac -> phone: Mac's pv + min supported
     static let updateRequired = "updateRequired"    // Mac -> phone: peer is below the Mac's floor
     static let sleeping = "sleeping"                // phone -> Mac: device locked, reconnect on wake
-    static let closing = "closing"                  // phone -> Mac: app quit, end the session for good
+    static let closing = "closing"                  // phone -> Mac: app quit, end the session for good; Mac -> phone: the user disconnected
     static let streamConfig = "streamConfig"        // Mac -> receiver: selected video operating point
     // Custom fork extensions (additive, no `pv` bump — see PROTOCOL.md "Fork extensions").
     static let displays = "displays"                // Mac -> receiver: mirrorable screens + selection

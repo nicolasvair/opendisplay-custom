@@ -68,6 +68,10 @@ final class StreamReceiver: ObservableObject {
     @Published var fps = 0
     @Published var connected = false
     @Published var videoSize = CGSize.zero   // for touch coordinate mapping
+    /// The link dropped and the last picture is kept while the Mac redials.
+    @Published private(set) var holdingPicture = false
+    /// The picture on screen is not live (silent link or reconnect): say so.
+    @Published var interrupted = false
     @Published var perf = PerfStats()
     // Compatibility signal from the connected Mac (issue #132). Nil = no signal.
     // Merged into the update gate by ReceiverScreen.
@@ -443,6 +447,12 @@ final class StreamReceiver: ObservableObject {
     func setRenderingPaused(_ paused: Bool) {
         queue.async {
             guard paused != self.renderingPaused else { return }
+            // Nobody watches a held picture in the background, and it would
+            // be long stale by the time the app returns.
+            if paused, self.holding {
+                self.endHold(removingPicture: true)
+                if self.connection == nil { self.setConnected(false) }
+            }
             self.renderingPaused = paused
             Log.info(paused ? "rendering paused (backgrounded)" : "rendering resumed")
             if !paused {
@@ -921,6 +931,8 @@ final class StreamReceiver: ObservableObject {
         // sender to open its own flow after hello.
         cursorConnection?.cancel()
         cursorConnection = nil
+        senderEnded = false
+        if canHoldPicture { beginHold() }   // before the reset clears lastFrameAt
         resetStreamState()
         lastCursorSeq = 0   // the sender restarts its cursor sequence per session
         cursorPortAnnounced = false
@@ -950,7 +962,7 @@ final class StreamReceiver: ObservableObject {
             guard conn === self.connection else { return }   // replaced: stay quiet
             switch state {
             case .ready: onReady()
-            case .failed, .cancelled: self.setConnected(false)
+            case .failed, .cancelled: self.connectionLost()
             default: break
             }
         }
@@ -1005,9 +1017,18 @@ final class StreamReceiver: ObservableObject {
 
         watchdogTimer?.cancel()
         let watchdog = DispatchSource.makeTimerSource(queue: queue)
-        watchdog.schedule(deadline: .now() + 2.0, repeating: 2.0)
+        // Ticks fast so the notice shows on time; the drop decision keeps
+        // its 2s pace, so links are not cut any sooner than before.
+        watchdog.schedule(deadline: .now() + 0.5, repeating: 0.5)
+        var ticks = 0
         watchdog.setEventHandler { [weak self] in
+            ticks += 1
             guard let self, let conn = self.connection, conn.state == .ready else { return }
+            if self.keepsPictureAcrossReconnects, self.lastFrameAt != nil,
+               Date().timeIntervalSince(self.lastDataReceived) > Self.silenceBeforeNotice {
+                self.setInterrupted(true)
+            }
+            guard ticks % 4 == 0 else { return }
             // A remote path (cellular, far-away Mac) has much longer gaps
             // than a cable or a LAN; dropping it at 5 s would churn redials.
             // WiFi stalls for seconds too, and TCP recovers on its own.
@@ -1016,7 +1037,7 @@ final class StreamReceiver: ObservableObject {
             Log.info("watchdog: nothing from the Mac for >\(Int(limit))s — dropping connection")
             conn.cancel()
             self.connection = nil
-            self.setConnected(false)
+            self.connectionLost()
         }
         watchdog.resume()
         watchdogTimer = watchdog
@@ -1054,6 +1075,9 @@ final class StreamReceiver: ObservableObject {
             macInputP50 = obj["inp50"] as? Double ?? macInputP50
             macInputP95 = obj["inp95"] as? Double ?? macInputP95
             macCapFps = obj["capFps"] as? Int ?? macCapFps
+        case WireMessage.closing:
+            Log.info("the Mac ended the session")
+            senderEnded = true
         case "cursor":
             applyCursor(obj)
         case "cursorImg":
@@ -1222,8 +1246,9 @@ final class StreamReceiver: ObservableObject {
         // The normal AVSampleBufferDisplayLayer path must never inherit the
         // previous session's last frame. The cursor is a separate channel, so
         // retaining that image can otherwise look like a live desktop even
-        // when video setup failed.
-        displayLayer.flushAndRemoveImage()
+        // when video setup failed. A held picture is the exception: it is
+        // marked as interrupted and gone after `holdLimit` at the latest.
+        if holding { displayLayer.flush() } else { displayLayer.flushAndRemoveImage() }
         if let session = decompressionSession {
             VTDecompressionSessionInvalidate(session)
             decompressionSession = nil
@@ -1524,6 +1549,7 @@ final class StreamReceiver: ObservableObject {
             guard let self, conn === self.connection else { return }
             if let data, !data.isEmpty {
                 self.lastDataReceived = Date()
+                if !self.holding { self.setInterrupted(false) }
                 self.bytesThisWindow += data.count
                 self.buffer.append(data)
                 self.drainFrames()
@@ -1535,14 +1561,14 @@ final class StreamReceiver: ObservableObject {
                 Log.info("receive error: \(error) — dropping connection")
                 conn.cancel()
                 self.connection = nil
-                self.setConnected(false)
+                self.connectionLost()
                 return
             }
             if isComplete {
                 Log.info("peer closed connection")
                 conn.cancel()
                 self.connection = nil
-                self.setConnected(false)
+                self.connectionLost()
                 return
             }
             self.receive(on: conn)
@@ -1627,7 +1653,9 @@ final class StreamReceiver: ObservableObject {
             }
         }
         if formatDesc == nil, let sps, let pps {
-            displayLayer.flushAndRemoveImage()   // drop the previous format's last image
+            // Drop the previous format's last image, unless it is being held:
+            // the keyframe that follows replaces it.
+            if holding { displayLayer.flush() } else { displayLayer.flushAndRemoveImage() }
             buildFormatDescription(sps: sps, pps: pps)
         }
         guard !vclNALUs.isEmpty else { return }
@@ -1735,6 +1763,8 @@ final class StreamReceiver: ObservableObject {
             }
             displayLayer.enqueue(sample)
         }
+
+        if holding { endHold(removingPicture: false) }   // live again
 
         // Per-frame timing for the performance overlay.
         let now = Date()
@@ -1919,10 +1949,82 @@ final class StreamReceiver: ObservableObject {
         DispatchQueue.main.async { self.status = text }
     }
 
-    private func setConnected(_ value: Bool) {
+    // MARK: - Last picture across a reconnect
+
+    /// Set by the iOS app, whose UI marks the held picture as not live.
+    var keepsPictureAcrossReconnects = false
+    /// Matches the Mac's WiFi grace: past it the Mac gave up on the session.
+    private static let holdLimit: TimeInterval = 20
+    /// Two missed Mac pings (one every 2s).
+    private static let silenceBeforeNotice: TimeInterval = 4
+    /// A quick swap to a spare connection needs no notice.
+    private static let holdBeforeNotice: TimeInterval = 0.7
+    // All confined to `queue`; the published twins above follow them.
+    private var holding = false
+    private var holdGeneration = 0
+    private var noticeShown = false
+    private var senderEnded = false   // the user disconnected on the Mac
+
+    private var canHoldPicture: Bool {
+        keepsPictureAcrossReconnects && !senderEnded && !renderingPaused
+            && (holding || lastFrameAt != nil)
+    }
+
+    /// The link dropped without anyone asking for it.
+    private func connectionLost() {
+        if canHoldPicture {
+            beginHold()
+            setConnected(false, holdingPicture: true)
+        } else {
+            setConnected(false)
+        }
+    }
+
+    /// Keep the last picture until the next session's first frame, or until
+    /// `holdLimit`. A drop during a hold does not extend it.
+    private func beginHold() {
+        guard !holding else { return }
+        holding = true
+        holdGeneration += 1
+        let generation = holdGeneration
+        Log.info("keeping the last picture while the Mac reconnects")
+        DispatchQueue.main.async { self.holdingPicture = true }
+        queue.asyncAfter(deadline: .now() + Self.holdBeforeNotice) { [weak self] in
+            guard let self, self.holding, self.holdGeneration == generation else { return }
+            self.setInterrupted(true)
+        }
+        queue.asyncAfter(deadline: .now() + Self.holdLimit) { [weak self] in
+            guard let self, self.holding, self.holdGeneration == generation else { return }
+            Log.info("no picture after \(Int(Self.holdLimit))s — letting the last one go")
+            self.endHold(removingPicture: true)
+            if self.connection == nil { self.setConnected(false) }
+        }
+    }
+
+    private func endHold(removingPicture: Bool) {
+        if holding {
+            holding = false
+            holdGeneration += 1
+            if removingPicture { displayLayer.flushAndRemoveImage() }
+            DispatchQueue.main.async { self.holdingPicture = false }
+        }
+        // No picture left to hold: the next session starts from nothing.
+        if removingPicture { lastFrameAt = nil }
+        setInterrupted(false)
+    }
+
+    private func setInterrupted(_ value: Bool) {
+        guard noticeShown != value else { return }
+        noticeShown = value
+        DispatchQueue.main.async { self.interrupted = value }
+    }
+
+    private func setConnected(_ value: Bool, holdingPicture: Bool = false) {
+        if !value, !holdingPicture { endHold(removingPicture: true) }
         DispatchQueue.main.async {
             self.connected = value
-            if !value {
+            // A held picture keeps its controls; they go with it.
+            if !value, !holdingPicture {
                 self.macProtocolVersion = WireProtocol.assumedWhenAbsent
                 self.macDisplays = []
                 self.selectedMacDisplay = nil

@@ -50,9 +50,10 @@ struct ReceiverScreen: View {
     @AppStorage("hasConnectedBefore") private var hasConnectedBefore = false
     @AppStorage("onboardingDismissed") private var onboardingDismissed = false
 
-    // Streaming = connected and the video format is known.
+    // Streaming = connected (or holding the last picture through a reconnect)
+    // and the video format is known.
     private var isStreaming: Bool {
-        model.receiver.connected && model.receiver.videoSize != .zero
+        (model.receiver.connected || model.receiver.holdingPicture) && model.receiver.videoSize != .zero
     }
 
     /// iPhone mirroring gets its own layout, portrait or landscape: the Mac
@@ -108,6 +109,7 @@ struct ReceiverScreen: View {
                         }
                         .ignoresSafeArea()
                     }
+                    if model.receiver.interrupted { ReconnectingOverlay() }
                     DictationOverlay()
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     if showAnalytics {
@@ -209,6 +211,25 @@ struct ReceiverScreen: View {
                 showOnboarding = true
             }
         }
+    }
+}
+
+/// Shown over a picture that is not live: the link went silent, or the Mac is
+/// reconnecting. Dims it so a frozen desktop is never mistaken for a live one.
+struct ReconnectingOverlay: View {
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.35).ignoresSafeArea()
+            HStack(spacing: 10) {
+                ProgressView().tint(.white)
+                Text("Reconnexion…").font(.headline).foregroundColor(.white)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+            .background(Color.black.opacity(0.75), in: Capsule())
+            .accessibilityElement(children: .combine)
+        }
+        .allowsHitTesting(false)
     }
 }
 
@@ -648,6 +669,7 @@ final class ReceiverModel: ObservableObject {
         remote = RemoteConnector(receiver: receiver)
         // The control bar, keyboard and trackpad are local (custom build).
         receiver.localControls = true
+        receiver.keepsPictureAcrossReconnects = true
         receiver.reservedBottomPoints = Double(LocalControls.barHeight)
         // Announce the native panel size to the Mac.
         let native = UIScreen.main.nativeBounds.size   // portrait pixels
@@ -690,6 +712,8 @@ final class ReceiverModel: ObservableObject {
                 ]
             }
             receiver.connected = true
+            // `-previewInterrupted` shows the reconnecting notice.
+            receiver.interrupted = args.contains("-previewInterrupted")
             return
         }
         #endif

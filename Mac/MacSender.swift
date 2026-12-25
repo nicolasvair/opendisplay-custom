@@ -219,6 +219,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     // Liveness: both sides ping every 2s; if nothing arrives for 5s the link
     // is half-open (e.g. usbmuxd accepted but the device is gone) — reconnect.
     private var lastReceived = Date()
+    // Spare connection dialed next to a silent WiFi one (ParallelRedial).
+    // Confined to `queue`.
+    private var spareConnection: NWConnection?
+    private var spareDialedAt: TimeInterval = 0
 
     // Session created after the receiver went to sleep: it refuses
     // connections until its screen is back, so dial failures mean "asleep",
@@ -1031,7 +1035,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         await status("\(mode == .extend ? "Extending to" : "Mirroring to") \(kind) (\(pixelsWide)×\(pixelsHigh))")
     }
 
-    func stop() {
+    /// `announcingEnd`: the user ended the session, so tell the receiver not
+    /// to hold its last picture waiting for a reconnect.
+    func stop(announcingEnd: Bool = false) {
         stopped = true
         if let observer = screenParametersObserver {
             NotificationCenter.default.removeObserver(observer)
@@ -1046,7 +1052,13 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         cursorImageTimer = nil
         stream?.stopCapture { _ in }
         stream = nil
-        connection?.cancel()
+        if announcingEnd, let conn = connection, conn.state == .ready {
+            sendJSONFrame("{\"type\":\"\(WireMessage.closing)\"}", on: conn) { conn.cancel() }
+            // The completion may never fire on a dying link.
+            queue.asyncAfter(deadline: .now() + 1) { conn.cancel() }
+        } else {
+            connection?.cancel()
+        }
         connection = nil
         // Held strongly: this sender may be gone before the block runs.
         let injector = inputInjector
@@ -1057,6 +1069,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         queue.async { [weak self] in
             self?.closeCursorChannel()
             self?.stopUpgradeProbing()
+            self?.dropSpare()
             self?.releaseLockScreenActivity()
         }
         if let encoder { VTCompressionSessionInvalidate(encoder) }
@@ -1119,6 +1132,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             self.connection = nil
             self.closeCursorChannel()
             self.stopUpgradeProbing()
+            self.dropSpare()
             self.pendingSends = 0
             self.pipelineLock.lock()
             self.pendingEncodes = 0
@@ -1652,6 +1666,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         if let selected = activeStreamConfigurationSnapshot {
             sendStreamConfiguration(selected, on: conn)
         }
+        // Sends of the retired connection no longer count (sendFramedOnQueue).
+        pendingSends = 0
         connectionReady = true
         // Keep cached pixels: ScreenCaptureKit stays quiet on a static
         // display, and the watchdog needs them to force the reconnect IDR.
@@ -1834,6 +1850,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// called on `queue`) — the make-before-break half of a migration.
     private func adoptLive(_ conn: NWConnection) {
         dialGeneration += 1   // a redial in flight must not clobber this
+        dropSpare()
         closeCursorChannel()  // rebuilt from the next hello on the new path
         // Close the video gate before publishing the new socket. Encoded
         // callbacks deliver on `queue` and carry the old connection generation,
@@ -2054,6 +2071,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         currentPathDirectLink = false
         dialGeneration += 1   // a USB dial still in flight must not adopt
         let generation = dialGeneration
+        dropSpare()
         connection?.cancel()
         connection = nil
         closeCursorChannel()   // rebuilt from the next hello
@@ -2074,6 +2092,60 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             guard let self, generation == self.dialGeneration, !self.stopped else { return }
             self.connect()
         }
+    }
+
+    // MARK: - Parallel redial (WiFi stalls)
+
+    /// Called on every watchdog tick: dial a spare next to a live WiFi
+    /// connection that went silent. The receiver parks it and keeps the
+    /// current session until the spare carries bytes, which only happens
+    /// once `adoptLive` picks it.
+    private func dialSpareIfSilent() {
+        guard connectionReady, isPairedWiFi, !currentPathDirectLink,
+              let live = connection, let secret = pairingSecret else { return }
+        let silence = Date().timeIntervalSince(lastReceived)
+        let age = spareConnection == nil ? nil : uptime - spareDialedAt
+        guard ParallelRedial.action(silence: silence, livenessTimeout: livenessTimeout,
+                                    spareAge: age) == .dial else { return }
+        dropSpare()
+        // The address that already works: a Bonjour dial would add mDNS
+        // traffic and an IPv4/IPv6 race to a network that is struggling.
+        // Should the address have changed, the watchdog's redial resolves it.
+        guard let endpoint = live.currentPath?.remoteEndpoint,
+              case .hostPort = endpoint else { return }
+        let spare = NWConnection(
+            to: endpoint, using: SecureTransport.parameters(keys: [(PairingIdentity.macID, secret)]))
+        spareConnection = spare
+        spareDialedAt = uptime
+        Log.info("\(endpointName) silent for \(Int(silence))s — dialing a spare connection, keeping the current one")
+        spare.stateUpdateHandler = { [weak self] state in
+            guard let self, self.spareConnection === spare else { return }
+            switch state {
+            case .ready:
+                // `ready` includes the TLS handshake, so the receiver app
+                // itself answered, not just its kernel.
+                guard !self.stopped, self.connectionReady, self.connection === live else {
+                    self.dropSpare()
+                    return
+                }
+                let frozen = Int(Date().timeIntervalSince(self.lastReceived))
+                Log.info("spare connection answered after \(frozen)s of silence — moving the session onto it")
+                self.spareConnection = nil   // adopted, no longer a spare
+                self.adoptLive(spare)
+            case .failed(let error), .waiting(let error):
+                Log.info("spare connection failed: \(error)")
+                self.dropSpare()
+            default: break
+            }
+        }
+        spare.start(queue: queue)
+    }
+
+    private func dropSpare() {
+        guard let spare = spareConnection else { return }
+        spareConnection = nil
+        spare.stateUpdateHandler = nil
+        spare.cancel()
     }
 
     // MARK: - Liveness (ping + watchdog)
@@ -2118,6 +2190,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                     self.scheduleReconnect()
                 }
             }
+            self.dialSpareIfSilent()
             // The disconnect grace is otherwise only evaluated when a dial
             // changes state — a dial stuck in .preparing (withdrawn Bonjour
             // service) would keep a dead session's display up forever.
@@ -2414,6 +2487,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func handleControl(_ payload: Data, from source: NWConnection) {
         lastReceived = Date()
+        if spareConnection != nil, source === connection {
+            Log.info("\(endpointName) is back on the current connection — dropping the spare")
+            dropSpare()
+        }
         guard let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
               let type = obj["type"] as? String else {
             handleUnparseableControlLogAction(
@@ -3095,12 +3172,13 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// Send on a connection whose `.ready` callback is currently being
     /// handled, before `connectionReady` opens the video path.
-    private func sendJSONFrame(_ json: String, on connection: NWConnection) {
+    private func sendJSONFrame(_ json: String, on connection: NWConnection,
+                               completion: (() -> Void)? = nil) {
         let payload = Data(json.utf8)
         var header = UInt32(payload.count).bigEndian
         var frame = Data(bytes: &header, count: 4)
         frame.append(payload)
-        connection.send(content: frame, completion: .contentProcessed { _ in })
+        connection.send(content: frame, completion: .contentProcessed { _ in completion?() })
     }
 
     /// VideoToolbox calls back on its own thread. Return to the sender queue so
@@ -3125,7 +3203,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         frame.append(payload)
         pendingSends += 1
         connection.send(content: frame, completion: .contentProcessed { [weak self] error in
-            guard let self else { return }
+            // Cancelling a connection completes its outstanding sends after the
+            // count restarted for the next one. Counting those down too left
+            // it negative, and each reconnect raised the cap by up to 3 frames.
+            guard let self, self.connection === connection else { return }
             self.pendingSends -= 1
             if let error {
                 Log.info("send error: \(error)")
