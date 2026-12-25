@@ -1010,7 +1010,8 @@ final class StreamReceiver: ObservableObject {
             guard let self, let conn = self.connection, conn.state == .ready else { return }
             // A remote path (cellular, far-away Mac) has much longer gaps
             // than a cable or a LAN; dropping it at 5 s would churn redials.
-            let limit: TimeInterval = self.isRemoteSession ? 15 : 5
+            // WiFi stalls for seconds too, and TCP recovers on its own.
+            let limit: TimeInterval = self.isRemoteSession ? 15 : self.transport == "WiFi" ? 12 : 5
             guard Date().timeIntervalSince(self.lastDataReceived) > limit else { return }
             Log.info("watchdog: nothing from the Mac for >\(Int(limit))s — dropping connection")
             conn.cancel()
@@ -1178,6 +1179,7 @@ final class StreamReceiver: ObservableObject {
 
     private var pointerSeq: UInt64 = 0   // never rewound: the Mac resets its ack per session
     private var pendingPointer: [(seq: UInt64, dx: Double, dy: Double, time: CFTimeInterval)] = []
+    private static let pointerAckTimeout: CFTimeInterval = 12
     private var pointerAckSupported = false   // the Mac acks moves (older ones do not)
     private var macDisplayPoints: CGSize?
 
@@ -1190,10 +1192,13 @@ final class StreamReceiver: ObservableObject {
     /// Shows the predicted cursor; false when there is nothing to predict.
     @discardableResult
     private func showPredictedCursor() -> Bool {
-        // A move the Mac never acknowledges (dropped, no injector) must not
-        // leave the cursor drifting.
+        // A move the Mac never acknowledges (no injector) must not leave the
+        // cursor drifting. But a stalled link acknowledges late, not never:
+        // forgetting a move then throws the cursor back, and it jumps forward
+        // again once the Mac catches up. So wait as long as a silent link is
+        // kept alive; the reconnect that follows clears the moves it lost.
         let now = CACurrentMediaTime()
-        pendingPointer.removeAll { now - $0.time > 1 }
+        pendingPointer.removeAll { now - $0.time > Self.pointerAckTimeout }
         guard pointerAckSupported, !pendingPointer.isEmpty, cursorState.visible,
               let size = macDisplayPoints else { return false }
         let dx = pendingPointer.reduce(0) { $0 + $1.dx }

@@ -149,7 +149,32 @@ final class InputInjector {
         event.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
         if !clickFlags.isEmpty { event.flags = clickFlags }
         event.post(tap: .cghidEventTap)
+        lastPointer = (point, CFAbsoluteTimeGetCurrent())
         if !isDown { releaseClickModifiers() }
+    }
+
+    /// Lets go of whatever this receiver still holds. Its release never comes
+    /// when the link drops or the app closes mid-drag, and the button would
+    /// stay down for the whole Mac: every later move, from any device, drags.
+    func releasePresses() {
+        let touchDown = isDown, padDown = pad.dragging
+        guard touchDown || padDown || localLeftDown || localRightDown else { return }
+        Log.info("receiver gone while a mouse button was held — releasing it")
+        let at = pointerPosition()
+        // Click count 0: the press ends without a click (see handleTouch).
+        if padDown || localLeftDown || (touchDown && !pressIsRight) {
+            postMouse(.leftMouseUp, at: at, clickState: 0)
+        }
+        if localRightDown || (touchDown && pressIsRight) {
+            postMouse(.rightMouseUp, at: at, clickState: 0, button: .right)
+        }
+        isDown = false
+        pad.dragging = false
+        pad.fingerDown = false
+        pad.lastEvent = 0
+        localLeftDown = false
+        localRightDown = false
+        releaseClickModifiers()
     }
 
     private func holdClickModifiers(_ mods: Int) {
@@ -326,7 +351,16 @@ final class InputInjector {
     private var localRightDown = false
     // Where the receiver last put the cursor: a button right after a move
     // must land there, and a freshly posted move can still read back stale.
-    private var lastPointer: (point: CGPoint, time: CFAbsoluteTime)?
+    // Shared by every session, like the cursor itself: with two receivers
+    // connected, a position private to each would pull the cursor back to
+    // where this one left it, undoing the other's moves. Each session has its
+    // own queue, hence the lock.
+    private static let lastPointerLock = NSLock()
+    private static var sharedLastPointer: (point: CGPoint, time: CFAbsoluteTime)?
+    private var lastPointer: (point: CGPoint, time: CFAbsoluteTime)? {
+        get { Self.lastPointerLock.withLock { Self.sharedLastPointer } }
+        set { Self.lastPointerLock.withLock { Self.sharedLastPointer = newValue } }
+    }
 
     private func pointerPosition() -> CGPoint {
         if let last = lastPointer, CFAbsoluteTimeGetCurrent() - last.time < 1 { return last.point }

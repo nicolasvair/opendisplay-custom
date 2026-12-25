@@ -201,20 +201,47 @@ final class SenderController: ObservableObject {
     // (debugging escape hatch, e.g. an iproxy or SSH tunnel).
     @Published var host = UserDefaults.standard.string(forKey: "host") ?? "127.0.0.1"
     @Published var port = UserDefaults.standard.string(forKey: "port") ?? "9000"
-    // `-mode mirror` / `-mode extend` launch argument also works.
-    // Remembered across launches; a change (from here or a receiver's
-    // switch) rebuilds every session in the new mode.
-    @Published var mode = CaptureMode(rawValue: UserDefaults.standard.string(forKey: "mode") ?? "") ?? .extend {
-        didSet {
-            UserDefaults.standard.set(mode.rawValue, forKey: "mode")
-            if mode != oldValue { restartAll() }
-        }
+    // Extend or Mirror, and in Mirror the CGDisplay UUID of the Mac screen
+    // shown: each device keeps its own, keyed by settingsKey(for:) and
+    // remembered across launches. The single "mode" / "mirrorDisplayID" of
+    // older versions (or a `-mode mirror` launch argument) only serves
+    // devices that have not chosen yet.
+    @Published private var modeByDevice =
+        UserDefaults.standard.dictionary(forKey: "modeByDevice") as? [String: String] ?? [:] {
+        didSet { UserDefaults.standard.set(modeByDevice, forKey: "modeByDevice") }
     }
-    // Mirror mode: CGDisplay UUID of the screen the iPad picked (nil = main
-    // screen). Remembered across launches; a pick made from the receiver
-    // updates it without rebuilding the sessions (the sender already switched).
-    @Published var mirrorDisplayID: String? = UserDefaults.standard.string(forKey: "mirrorDisplayID") {
-        didSet { UserDefaults.standard.set(mirrorDisplayID, forKey: "mirrorDisplayID") }
+    private var mirrorDisplayByDevice =
+        UserDefaults.standard.dictionary(forKey: "mirrorDisplayByDevice") as? [String: String] ?? [:] {
+        didSet { UserDefaults.standard.set(mirrorDisplayByDevice, forKey: "mirrorDisplayByDevice") }
+    }
+
+    /// The same key for one device over USB, WiFi and remote access: its
+    /// install ID, or the session identity while that is unknown.
+    private func settingsKey(for target: ConnectionTarget) -> String {
+        let installID: String?
+        switch target {
+        case .usb(let udid): installID = udid.flatMap { installIDByUDID[$0] }
+        case .wifi(let result): installID = txtID(of: result)
+        case .remote(let peerID): installID = remotePeers.first { $0.id == peerID }?.installID
+        }
+        return installID ?? target.sessionID
+    }
+
+    func mode(for target: ConnectionTarget) -> CaptureMode {
+        modeByDevice[settingsKey(for: target)].flatMap(CaptureMode.init)
+            ?? CaptureMode(rawValue: UserDefaults.standard.string(forKey: "mode") ?? "") ?? .extend
+    }
+
+    /// Switch one device; the others keep their mode and their session.
+    func setMode(_ mode: CaptureMode, for target: ConnectionTarget) {
+        guard mode != self.mode(for: target) else { return }
+        modeByDevice[settingsKey(for: target)] = mode.rawValue
+        restart(sessions.filter { settingsKey(for: $0.target) == settingsKey(for: target) })
+    }
+
+    private func mirrorDisplay(for target: ConnectionTarget) -> String? {
+        mirrorDisplayByDevice[settingsKey(for: target)]
+            ?? UserDefaults.standard.string(forKey: "mirrorDisplayID")
     }
     @Published var quality = StreamQuality(rawValue: UserDefaults.standard.string(forKey: "quality") ?? "") ?? .best {
         didSet { UserDefaults.standard.set(quality.rawValue, forKey: "quality") }
@@ -391,6 +418,7 @@ final class SenderController: ObservableObject {
                 guard let self else { return }
                 self.discovered = Array(results.filter { PairingWire.txtFlag($0, PairingWire.secureTXTKey) })
                 self.endSessionsWhoseServiceVanished()
+                self.sessions.forEach { self.updateVisibility(of: $0) }
                 self.autoConnect()
             }
         }
@@ -575,6 +603,13 @@ final class SenderController: ObservableObject {
         }
     }
 
+    /// Tells a WiFi session's sender whether its device is on the network, so
+    /// it does not keep dialing one whose app is closed.
+    private func updateVisibility(of session: DeviceSession) {
+        guard case .wifi = session.target, !session.onUSB else { return }
+        session.sender.setPeerVisible(wifiService(for: session) != nil)
+    }
+
     /// The discovered WiFi service belonging to this session's device.
     private func wifiService(for session: DeviceSession) -> NWBrowser.Result? {
         discovered.first { result in
@@ -725,11 +760,11 @@ final class SenderController: ObservableObject {
         let name = label(for: target)
         // Inbound connections run on the remote listener's queue — their
         // callbacks are bound to the queue they were started on.
-        let sender = MacSender(transport: transport, name: name, mode: mode,
+        let sender = MacSender(transport: transport, name: name, mode: mode(for: target),
                                quality: quality, displaySerial: Self.displaySerial(for: id),
                                identityOffset: identityOffset(for: id),
                                awaitingWake: awaitingWake,
-                               preferredMirrorDisplayID: mirrorDisplayID,
+                               preferredMirrorDisplayID: mirrorDisplay(for: target),
                                queue: inbound != nil ? RemoteListener.queue : nil)
         sender.setPairingSecret(secret)
         let session = DeviceSession(id: id, target: target, name: name, sender: sender)
@@ -749,6 +784,13 @@ final class SenderController: ObservableObject {
             session.deviceKind = info.device
             if case .usb(let udid?) = session.target, let installID = info.id {
                 self.installIDByUDID[udid] = installID
+                // First hello over this cable from a device known over WiFi:
+                // its own mode only becomes known now. Converges, since the
+                // rebuilt session starts with the identity already learned.
+                if session.sender.mode != self.mode(for: session.target) {
+                    self.restart([session])
+                    return
+                }
             }
             // Remote access: address update for remote peers, and a USB
             // session takes over from a remote one for the same device.
@@ -805,12 +847,14 @@ final class SenderController: ObservableObject {
             self.disconnect(session)
         }
         sender.onModeRequested = { [weak self] mode in
-            Log.info("receiver asked for \(mode.rawValue) mode")
-            self?.mode = mode
+            Log.info("\(id) asked for \(mode.rawValue) mode")
+            self?.setMode(mode, for: target)
         }
-        sender.onMirrorDisplayChosen = { [weak self] id in
-            Log.info("receiver chose mirror screen \(id)")
-            self?.mirrorDisplayID = id
+        // The sender already switched screens: only remember the choice.
+        sender.onMirrorDisplayChosen = { [weak self] displayID in
+            guard let self else { return }
+            Log.info("\(id) chose mirror screen \(displayID)")
+            self.mirrorDisplayByDevice[self.settingsKey(for: target)] = displayID
         }
         sender.onDisplayIdentityBumped = { [weak session] totalOffset in
             // The sender reports the validated absolute offset — store it
@@ -833,6 +877,7 @@ final class SenderController: ObservableObject {
             self.end(session)
         }
         sessions.append(session)
+        updateVisibility(of: session)
         if let inbound { sender.adoptInbound(inbound) }
         Task {
             do {
@@ -891,12 +936,13 @@ final class SenderController: ObservableObject {
         remoteCabledSessions.remove(session.id)
     }
 
-    /// Mode/quality apply per-pipeline at construction — rebuild every session.
-    func restartAll() {
-        guard running else { return }
-        let targets = sessions.map(\.target)
-        sessions.forEach { $0.sender.stop() }
-        sessions.removeAll()
+    /// Quality applies per-pipeline at construction — rebuild every session.
+    func restartAll() { restart(sessions) }
+
+    private func restart(_ restarted: [DeviceSession]) {
+        guard !restarted.isEmpty else { return }
+        let targets = restarted.map(\.target)
+        restarted.forEach { end($0) }
         // Remote sessions are never dialed by the Mac: stopping one closes its
         // connection and the device redials into a session built with the
         // new settings.
@@ -1103,6 +1149,7 @@ struct ContentView: View {
                                 }
                                 Spacer()
                                 if let target = entry.preferredTarget {
+                                    ModePicker(target: target, controller: controller)
                                     Button("Connect") {
                                         controller.connect(to: target, userInitiated: true)
                                     }
@@ -1112,12 +1159,6 @@ struct ContentView: View {
                         }
                     }
                 }
-
-                Picker("Mode", selection: $controller.mode) {
-                    Text("Extend").tag(CaptureMode.extend)
-                    Text("Mirror").tag(CaptureMode.mirror)
-                }
-                .pickerStyle(.segmented)
 
                 VStack(alignment: .leading, spacing: 4) {
                     Picker("Quality", selection: $controller.quality) {
@@ -1272,10 +1313,27 @@ struct ContentView: View {
 
 /// One connected device: live status, throughput, reconnect + disconnect.
 @MainActor
+/// Extend or Mirror for one device.
+struct ModePicker: View {
+    let target: ConnectionTarget
+    @ObservedObject var controller: SenderController
+
+    var body: some View {
+        Picker("Mode", selection: Binding(get: { controller.mode(for: target) },
+                                          set: { controller.setMode($0, for: target) })) {
+            Text("Extend").tag(CaptureMode.extend)
+            Text("Mirror").tag(CaptureMode.mirror)
+        }
+        .labelsHidden()
+        .controlSize(.small)
+        .fixedSize()
+    }
+}
+
 struct SessionRow: View {
     let title: String
     @ObservedObject var session: DeviceSession
-    let controller: SenderController
+    @ObservedObject var controller: SenderController
 
     private var statusColor: Color {
         if session.status.hasPrefix("Extending") || session.status.hasPrefix("Mirroring")
@@ -1306,6 +1364,7 @@ struct SessionRow: View {
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(.secondary)
             }
+            ModePicker(target: session.target, controller: controller)
             Button {
                 if session.failed {
                     controller.retry(session)

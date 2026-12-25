@@ -965,7 +965,7 @@ Receiver to sender:
 
 | `type` | Fields | Purpose |
 |---|---|---|
-| `setMode` | `mode` (`"extend"` or `"mirror"`) | Switch the sender between extending and mirroring; the sender rebuilds its sessions |
+| `setMode` | `mode` (`"extend"` or `"mirror"`) | Switch the sender between extending and mirroring; the sender rebuilds this receiver's session (custom build: the choice is remembered per device) |
 | `pointer` | `dx`, `dy`, `q`? | Relative pointer move, in desktop points, acceleration already applied by the receiver; `q` numbers it (increasing) so the receiver can predict the cursor (see `cursor.a`) |
 | `pointerMode` | `mode` (`"touch"`/`"trackpad"`) | The receiver's pointer mode changed; in mirror mode, switching to trackpad brings a cursor left on another screen back onto the mirrored one |
 | `button` | `button` (`"left"`/`"right"`), `down`, `clicks`?, `x`?, `y`? | Mouse button at the current cursor position (`x`, `y` optionally normalized, section 7); `clicks` defaults to 1 |
@@ -1062,6 +1062,12 @@ connection is up. The `ping` messages exist for exactly this; both official
 apps send theirs every **2 s**. An implementation MAY use different
 timeouts but SHOULD keep the 2 s ping cadence so it stays comfortably
 inside its peer's window.
+
+Custom build: on WiFi both ends wait **12 s** instead of 5 s, each dial
+attempt gets 10 s and the grace is 20 s. WiFi stalls of several seconds are
+common with two receivers connected, and redialing during one prolongs it.
+A device that is not advertising its Bonjour service is dialed only every
+30 s, and at once when the service comes back.
 
 On a remote-access session (section 2.4) the silence window is 15 s, and
 reconnection is the device's job, since the Mac cannot dial it (2.4.6).

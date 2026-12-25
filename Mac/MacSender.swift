@@ -125,7 +125,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     // receiver refuses plaintext from the network. Queue-confined.
     private var pairingSecret: Data?
     private let endpointName: String
-    private let mode: CaptureMode
+    let mode: CaptureMode
     private let quality: StreamQuality
     // Stable per-device serial for the virtual display, so macOS can tell
     // multiple OpenDisplay monitors apart and persist their arrangement.
@@ -190,9 +190,21 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     private var disconnectedSince: TimeInterval?
     // A remote device redials on its own over a cellular path that stalls
     // and hands over between networks: keep its display longer.
-    private var disconnectGraceSeconds: TimeInterval { isInbound ? 30 : 10 }
+    private var disconnectGraceSeconds: TimeInterval { isInbound ? 30 : isPairedWiFi ? 20 : 10 }
     // Silence that marks the link dead (PROTOCOL.md 2.4.6: 15s on remote).
-    private var livenessTimeout: TimeInterval { isInbound ? 15 : 5 }
+    private var livenessTimeout: TimeInterval { isInbound ? 15 : isPairedWiFi ? 12 : 5 }
+    // WiFi stalls for several seconds at a time, all the more with two
+    // receivers streaming, and TCP rides that out by itself. Giving up at 5s
+    // threw away sessions and TLS handshakes that were about to come through,
+    // and redialing (up to three racing handshakes per device) fed the stall:
+    // both receivers then reconnected in a loop.
+    private var dialTimeout: TimeInterval { isPairedWiFi ? 10 : 5 }
+    private var isPairedWiFi: Bool {
+        if case .tcp = transport { return pairingSecret != nil }
+        return false
+    }
+    // Whether the receiver's Bonjour service is on the network (WiFi only).
+    private var peerVisible = true
     // Queue-confined like `transport`.
     private var isInbound: Bool {
         if case .inbound = transport { return true }
@@ -1036,6 +1048,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         stream = nil
         connection?.cancel()
         connection = nil
+        // Held strongly: this sender may be gone before the block runs.
+        let injector = inputInjector
+        queue.async { injector?.releasePresses() }
         // Cursor-channel state is confined to `queue` (the 120Hz poll and the
         // UDP callbacks run there); tearing it down from the main actor races
         // them.
@@ -1242,6 +1257,19 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             guard let self, !self.stopped, self.everConnected,
                   !self.connectionReady else { return }
             self.reportGone("service withdrawn and connection down — receiver app is gone, ending session")
+        }
+    }
+
+    /// The receiver's Bonjour service appeared on, or left, the network.
+    /// Paces the wait for a device that is away: see scheduleReconnect.
+    func setPeerVisible(_ visible: Bool) {
+        queue.async { [weak self] in
+            guard let self, !self.stopped, visible != self.peerVisible else { return }
+            self.peerVisible = visible
+            // Back: a dial begun while it was away never resolves, start over.
+            guard visible, !self.everConnected, !self.connectionReady else { return }
+            Log.info("\(self.endpointName) is back on the network — dialing")
+            self.scheduleReconnect()
         }
     }
 
@@ -1605,6 +1633,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         // the same block lets queued samples from the retired session be
         // rejected when they eventually reach the sender queue.
         pointerEchoLock.withLock { pointerEcho = nil }
+        inputInjector?.releasePresses()   // a button-up lost with the old link
         cursorQueue.async {
             self.cursorSeq = 0
             self.lastCursorSent = (-1, -1, false, 0)
@@ -1900,7 +1929,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         // Bonjour resolution, so the retry loop reaches the receiver the
         // moment it advertises again.
         let generation = dialGeneration
-        queue.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+        queue.asyncAfter(deadline: .now() + dialTimeout) { [weak self] in
             guard let self, generation == self.dialGeneration, !self.stopped,
                   self.connection === conn, conn.state != .ready else { return }
             Log.info("dial timed out in \(conn.state) — redialing")
@@ -2018,6 +2047,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             }
         }
         connectionReady = false
+        inputInjector?.releasePresses()
         // Whatever this session rode is gone; deciding to redial means it is
         // an ordinary reconnecting session now. A stale direct-link flag here
         // would let the first dial hiccup end the session via linkDied.
@@ -2031,7 +2061,11 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         pipelineLock.lock()
         pendingEncodes = 0
         pipelineLock.unlock()
-        queue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+        // Waiting for a receiver that is not even on the network (app closed,
+        // device asleep): no point dialing nonstop, setPeerVisible dials when
+        // it shows up. The slow retry covers a missed Bonjour event.
+        let delay: TimeInterval = !peerVisible && !everConnected ? 30 : 1
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
             // Generation-guarded so a switchTransport (or another reconnect)
             // that landed in this 1s window supersedes this dial instead of
             // racing it — otherwise the queued connect() re-dials the new
